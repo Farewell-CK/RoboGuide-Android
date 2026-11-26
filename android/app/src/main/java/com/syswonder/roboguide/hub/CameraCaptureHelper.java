@@ -98,48 +98,51 @@ public class CameraCaptureHelper {
             String fileName = "obs_" + executionId + "_" + result.timestampMs + ".jpg";
             File outputFile = new File(artifactDir, fileName);
 
-            // 3. Try capturing from physical hardware camera via Camera2 API
-            boolean physicalCaptured = tryPhysicalCameraCapture(context, outputFile);
-            if (!physicalCaptured) {
-                if (!allowDemoFallback) {
-                    // Production path: never falsify real observation with synthetic images
-                    result.success = false;
-                    result.errorMessage = "E_CAMERA_UNAVAILABLE: Physical camera capture failed or camera hardware busy/unavailable";
-                    return result;
-                } else {
-                    // Isolated demo path only
-                    Log.i(TAG, "DEMO MODE: Using synthetic sensor pattern for observation artifact");
-                    generateSensorFallbackImage(outputFile, executionId, expectedCondition, result.timestampMs);
-                }
+            // 3. Capture with 3A convergence (instant from active stream, or 3A-converged cold capture)
+            CaptureResult streamCapture = CameraStreamManager.getInstance().captureArtifact(context, executionId, expectedCondition);
+            if (streamCapture != null && streamCapture.success) {
+                return streamCapture;
             }
 
-            if (!outputFile.exists() || outputFile.length() == 0) {
+            if (!allowDemoFallback) {
+                // Production path: never falsify real observation with synthetic images
                 result.success = false;
-                result.errorMessage = "E_CAPTURE_FAILED: Output image file was not created or has 0 bytes";
+                result.errorMessage = streamCapture != null && streamCapture.errorMessage != null
+                        ? streamCapture.errorMessage
+                        : "E_CAMERA_UNAVAILABLE: Physical camera capture failed or camera hardware busy/unavailable";
+                return result;
+            } else {
+                // Isolated demo path only
+                Log.i(TAG, "DEMO MODE: Using synthetic sensor pattern for observation artifact");
+                generateSensorFallbackImage(outputFile, executionId, expectedCondition, result.timestampMs);
+
+                if (!outputFile.exists() || outputFile.length() == 0) {
+                    result.success = false;
+                    result.errorMessage = "E_CAPTURE_FAILED: Output image file was not created or has 0 bytes";
+                    return result;
+                }
+
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] buffer = new byte[8192];
+                int read;
+                try (InputStream is = new FileInputStream(outputFile)) {
+                    while ((read = is.read(buffer)) != -1) {
+                        digest.update(buffer, 0, read);
+                    }
+                }
+
+                byte[] hashBytes = digest.digest();
+                StringBuilder sb = new StringBuilder();
+                for (byte b : hashBytes) {
+                    sb.append(String.format("%02x", b));
+                }
+
+                result.success = true;
+                result.filePath = outputFile.getAbsolutePath();
+                result.sizeBytes = outputFile.length();
+                result.sha256Digest = "sha256:" + sb.toString();
                 return result;
             }
-
-            // 4. Compute exact SHA-256 digest over persisted bytes
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[8192];
-            int read;
-            try (InputStream is = new FileInputStream(outputFile)) {
-                while ((read = is.read(buffer)) != -1) {
-                    digest.update(buffer, 0, read);
-                }
-            }
-
-            byte[] hashBytes = digest.digest();
-            StringBuilder sb = new StringBuilder();
-            for (byte b : hashBytes) {
-                sb.append(String.format("%02x", b));
-            }
-
-            result.success = true;
-            result.filePath = outputFile.getAbsolutePath();
-            result.sizeBytes = outputFile.length();
-            result.sha256Digest = "sha256:" + sb.toString();
-            return result;
 
         } catch (Exception e) {
             result.success = false;

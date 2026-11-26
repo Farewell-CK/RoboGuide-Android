@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.Manifest;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -34,6 +36,7 @@ public class PhoneNodeForegroundService extends Service {
     public static final String EXTRA_STATE = "extra_state";
     public static final String EXTRA_DETAIL = "extra_detail";
 
+    private volatile boolean cameraTypeActive = false;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -89,22 +92,20 @@ public class PhoneNodeForegroundService extends Service {
 
         acquireLocks();
         Notification notification = buildNotification(nodeId, state, detail);
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "startForeground failed: " + t.getMessage());
-        }
+        promoteToForeground(notification);
 
-        // Ensure PhoneNodeManager session is active if started sticky or via intent
+        // Ensure PhoneNodeManager session is active only when Edge Node mode is explicitly enabled
         try {
+            PhoneNodeConfig cfg = PhoneNodeConfig.load(getApplicationContext());
+            if (cfg == null || !cfg.enableEdgeNode) {
+                releaseLocks();
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             PhoneNodeManager mgr = PhoneNodeManager.getInstance(getApplicationContext());
             if (mgr.getState() == PhoneNodeManager.NodeState.DISCONNECTED) {
-                PhoneNodeConfig cfg = PhoneNodeConfig.load(getApplicationContext());
-                if (cfg != null && cfg.useMtls
+                if (cfg.useMtls
                         && cfg.nodeCertPem != null && !cfg.nodeCertPem.trim().isEmpty()
                         && cfg.nodeKeyPem != null && !cfg.nodeKeyPem.trim().isEmpty()) {
                     mgr.connectWithConfig(cfg);
@@ -113,6 +114,44 @@ public class PhoneNodeForegroundService extends Service {
         } catch (Throwable ignored) {}
 
         return START_STICKY;
+    }
+
+    /**
+     * Declares dataSync (always) plus camera (when CAMERA is granted) so remote
+     * observation.acquire@v1 can open the camera while the app is backgrounded.
+     * Android 14+ rejects a camera-type start from the background, so fall back to dataSync only;
+     * the UI re-promotes whenever it becomes visible.
+     */
+    private void promoteToForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+            } catch (Throwable t) {
+                Log.w(TAG, "startForeground failed: " + t.getMessage());
+            }
+            return;
+        }
+        int dataSync = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+        boolean cameraGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        if (cameraGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startForeground(NOTIFICATION_ID, notification, dataSync | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+                if (!cameraTypeActive) {
+                    Log.i(TAG, "Foreground service promoted with camera type; background capture enabled");
+                }
+                cameraTypeActive = true;
+                return;
+            } catch (Throwable t) {
+                cameraTypeActive = false;
+                Log.w(TAG, "Camera-type foreground start rejected (" + t.getClass().getSimpleName()
+                        + "); falling back to dataSync until the app is visible");
+            }
+        }
+        try {
+            startForeground(NOTIFICATION_ID, notification, dataSync);
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground failed: " + t.getMessage());
+        }
     }
 
     @Override

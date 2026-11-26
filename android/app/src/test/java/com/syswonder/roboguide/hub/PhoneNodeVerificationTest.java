@@ -672,4 +672,52 @@ public class PhoneNodeVerificationTest {
 
         assertNotEquals("Two phones must have distinct private keys", privA, privB);
     }
+
+    @Test
+    public void testIsActiveOrHandshakingCoversHandshakeStates() {
+        assertTrue(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.CONNECTING));
+        assertTrue(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.HELLO_SENT));
+        assertTrue(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.REGISTERING));
+        assertTrue(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.REGISTERED));
+        assertTrue(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.STREAMING));
+
+        assertFalse(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.DISCONNECTED));
+        assertFalse(PhoneNodeManager.isActiveOrHandshaking(PhoneNodeManager.NodeState.ERROR));
+    }
+
+    @Test
+    public void testSameConnectionConfigDetectsCertAndSniChanges() {
+        PhoneNodeConfig base = new PhoneNodeConfig();
+        base.nodeGrpcHost = "192.168.20.113";
+        base.nodeGrpcPort = 50051;
+        base.nodeId = "phone-node-alpha";
+        base.useMtls = true;
+        base.tlsServerName = "localhost";
+        base.serverCaCertPem = "CA-V1";
+        base.nodeCertPem = "CERT-V1";
+        base.nodeKeyPem = "KEY-V1";
+
+        PhoneNodeConfig identical = new PhoneNodeConfig();
+        identical.nodeGrpcHost = "192.168.20.113";
+        identical.nodeGrpcPort = 50051;
+        identical.nodeId = "phone-node-alpha";
+        identical.useMtls = true;
+        identical.tlsServerName = "localhost";
+        identical.serverCaCertPem = "CA-V1\n";
+        identical.nodeCertPem = "CERT-V1";
+        identical.nodeKeyPem = "KEY-V1";
+
+        assertTrue(PhoneNodeManager.isSameConnectionConfig(base, identical, "192.168.20.113", 50051, "phone-node-alpha"));
+
+        identical.nodeCertPem = "CERT-V2";
+        assertFalse(PhoneNodeManager.isSameConnectionConfig(base, identical, "192.168.20.113", 50051, "phone-node-alpha"));
+
+        identical.nodeCertPem = "CERT-V1";
+        identical.tlsServerName = "rg-controller";
+        assertFalse(PhoneNodeManager.isSameConnectionConfig(base, identical, "192.168.20.113", 50051, "phone-node-alpha"));
+
+        identical.tlsServerName = "localhost";
+        identical.useMtls = false;
+        assertFalse(PhoneNodeManager.isSameConnectionConfig(base, identical, "192.168.20.113", 50051, "phone-node-alpha"));
+    }
 }

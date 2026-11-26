@@ -25,6 +25,9 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -46,6 +49,12 @@ import org.json.JSONObject;
 public class PhoneNodeSecurityHelper {
 
     private static final String TAG = "PhoneNodeSecurity";
+    private static final Pattern CERT_PEM_BLOCK = Pattern.compile(
+            "-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+            Pattern.DOTALL);
+    private static final Pattern KEY_PEM_BLOCK = Pattern.compile(
+            "-----BEGIN (?:RSA |EC )?PRIVATE KEY-----.*?-----END (?:RSA |EC )?PRIVATE KEY-----",
+            Pattern.DOTALL);
 
     public static class SslBundle {
         public final SSLContext sslContext;
@@ -80,24 +89,23 @@ public class PhoneNodeSecurityHelper {
     }
 
     /**
-     * Parse X.509 certificates from PEM string containing one or more -----BEGIN CERTIFICATE----- blocks.
+     * Parse X.509 certificates from PEM text, ignoring any OpenSSL metadata headers
+     * (e.g. {@code Certificate: Data: ...}) or comments before/between PEM blocks.
      */
     public static List<X509Certificate> parseCertificates(String pem) throws Exception {
         if (pem == null || pem.trim().isEmpty()) {
             return Collections.emptyList();
         }
         CertificateFactory cf = CertificateFactory.getInstance("X.509");
-        ByteArrayInputStream bais = new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8));
         List<X509Certificate> certs = new ArrayList<>();
-        while (bais.available() > 0) {
-            try {
+        Matcher matcher = CERT_PEM_BLOCK.matcher(pem);
+        while (matcher.find()) {
+            String block = matcher.group().replace("\r\n", "\n");
+            try (ByteArrayInputStream bais = new ByteArrayInputStream(block.getBytes(StandardCharsets.UTF_8))) {
                 X509Certificate cert = (X509Certificate) cf.generateCertificate(bais);
                 if (cert != null) {
                     certs.add(cert);
                 }
-            } catch (Exception e) {
-                // End of certificates in stream
-                break;
             }
         }
         return certs;
@@ -127,8 +135,11 @@ public class PhoneNodeSecurityHelper {
             throw new IllegalArgumentException("Private key PEM string is empty");
         }
 
+        Matcher keyMatcher = KEY_PEM_BLOCK.matcher(pem);
+        String pemSegment = keyMatcher.find() ? keyMatcher.group() : pem;
+
         // Clean PEM boundaries and whitespace
-        String clean = pem.replace("-----BEGIN PRIVATE KEY-----", "")
+        String clean = pemSegment.replace("-----BEGIN PRIVATE KEY-----", "")
                 .replace("-----END PRIVATE KEY-----", "")
                 .replace("-----BEGIN RSA PRIVATE KEY-----", "")
                 .replace("-----END RSA PRIVATE KEY-----", "")
@@ -214,6 +225,9 @@ public class PhoneNodeSecurityHelper {
         TrustManager[] trustManagers;
         if (serverCaPem != null && !serverCaPem.trim().isEmpty()) {
             List<X509Certificate> caCerts = parseCertificates(serverCaPem);
+            if (caCerts.isEmpty()) {
+                throw new IllegalArgumentException("No valid X.509 certificates parsed from serverCaPem");
+            }
             KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
             trustStore.load(null, null);
             for (int i = 0; i < caCerts.size(); i++) {
@@ -269,23 +283,50 @@ public class PhoneNodeSecurityHelper {
 
     /**
      * Strict HostnameVerifier that checks the peer certificate against the expected server name.
-     * Never bypasses hostname checks: rejects null sessions or mismatched certificates.
+     * Uses value-based equals/hashCode so HttpsURLConnection connection pools reuse Keep-Alive mTLS sockets.
      */
     public static HostnameVerifier createStrictHostnameVerifier(final String expectedServerName) {
-        final HostnameVerifier defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier();
-        return new HostnameVerifier() {
-            @Override
-            public boolean verify(String hostname, SSLSession session) {
-                if (session == null) {
-                    return false;
-                }
-                if (expectedServerName != null && !expectedServerName.trim().isEmpty()) {
-                    String expected = expectedServerName.trim();
-                    return defaultVerifier.verify(expected, session);
-                }
-                return defaultVerifier.verify(hostname, session);
+        return new StrictHostnameVerifier(expectedServerName);
+    }
+
+    private static final class StrictHostnameVerifier implements HostnameVerifier {
+        private final HostnameVerifier defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier();
+        private final String normalizedExpectedServerName;
+
+        StrictHostnameVerifier(String expectedServerName) {
+            this.normalizedExpectedServerName =
+                    (expectedServerName != null && !expectedServerName.trim().isEmpty())
+                            ? expectedServerName.trim()
+                            : "";
+        }
+
+        @Override
+        public boolean verify(String hostname, SSLSession session) {
+            if (session == null) {
+                return false;
             }
-        };
+            if (!normalizedExpectedServerName.isEmpty()) {
+                return defaultVerifier.verify(normalizedExpectedServerName, session);
+            }
+            return defaultVerifier.verify(hostname, session);
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof StrictHostnameVerifier)) {
+                return false;
+            }
+            StrictHostnameVerifier other = (StrictHostnameVerifier) obj;
+            return Objects.equals(normalizedExpectedServerName, other.normalizedExpectedServerName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(StrictHostnameVerifier.class, normalizedExpectedServerName);
+        }
     }
 
     /**

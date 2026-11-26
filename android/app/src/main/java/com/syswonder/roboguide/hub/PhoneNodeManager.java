@@ -3,7 +3,14 @@ package com.syswonder.roboguide.hub;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
 import android.hardware.camera2.CameraManager;
+import android.media.ExifInterface;
+import android.net.Network;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -11,15 +18,21 @@ import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,6 +63,10 @@ public class PhoneNodeManager {
     public static final String PROTOCOL_VERSION = "roboguide.node-protocol/v0.4";
     public static final String NODE_CONTRACT_VERSION = "roboguide.node.v0.6";
 
+    static final String STATE_EXPORT_BATTERY = "phone-battery";
+    static final String STATE_EXPORT_CONNECTIVITY = "phone-connectivity";
+    static final long STATE_PUBLISH_INTERVAL_MS = 10_000L;
+
     public enum NodeState {
         DISCONNECTED,
         CONNECTING,
@@ -63,6 +80,64 @@ public class PhoneNodeManager {
     public interface StatusListener {
         void onStatusChanged(NodeState state, String detail);
         void onExecutionEvent(String executionId, String phase, String reason);
+    }
+
+    public static class PendingHumanTask {
+        public final String executionId;
+        public final String operation;
+        public final String kind; // "capture" | "verify_arrival" | "assist"
+        public final String title;
+        public final String prompt;
+        public final String predicate;
+        public final String relatedNodeId;
+        public final String relatedRegion;
+        public final String paramsJson;
+        public final long createdAtMs;
+
+        public PendingHumanTask(
+                String executionId,
+                String operation,
+                String kind,
+                String title,
+                String prompt,
+                String predicate,
+                String relatedNodeId,
+                String relatedRegion,
+                String paramsJson,
+                long createdAtMs) {
+            this.executionId = executionId;
+            this.operation = operation;
+            this.kind = kind;
+            this.title = title;
+            this.prompt = prompt;
+            this.predicate = predicate;
+            this.relatedNodeId = relatedNodeId;
+            this.relatedRegion = relatedRegion;
+            this.paramsJson = paramsJson;
+            this.createdAtMs = createdAtMs;
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("executionId", executionId);
+                obj.put("operation", operation);
+                obj.put("kind", kind);
+                obj.put("title", title);
+                obj.put("prompt", prompt);
+                if (predicate != null && !predicate.isEmpty()) obj.put("predicate", predicate);
+                if (relatedNodeId != null && !relatedNodeId.isEmpty()) obj.put("relatedNodeId", relatedNodeId);
+                if (relatedRegion != null && !relatedRegion.isEmpty()) obj.put("relatedRegion", relatedRegion);
+                obj.put("paramsJson", paramsJson != null ? paramsJson : "{}");
+                obj.put("createdAtMs", createdAtMs);
+            } catch (Exception ignored) {}
+            return obj;
+        }
+    }
+
+    public interface HumanTaskListener {
+        void onHumanTaskReceived(PendingHumanTask task);
+        void onHumanTaskResolved(String executionId, String phase);
     }
 
     private static PhoneNodeManager instance;
@@ -91,6 +166,7 @@ public class PhoneNodeManager {
     private Handler mainHandler;
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4);
     private final Map<String, Future<?>> activeExecutionTasks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingHumanTask> pendingHumanTasks = new ConcurrentHashMap<>();
 
     private synchronized Handler getMainHandler() {
         if (mainHandler == null) {
@@ -107,6 +183,7 @@ public class PhoneNodeManager {
     private ManagedChannel channel;
     private StreamObserver<RoboguideNode.NodeMessage> requestObserver;
     private ScheduledFuture<?> heartbeatFuture;
+    private ScheduledFuture<?> stateFuture;
     private ScheduledFuture<?> reconnectFuture;
 
     private String targetHost = "10.0.2.2";
@@ -125,10 +202,22 @@ public class PhoneNodeManager {
     private long lastHeartbeatAckMs = 0;
     private long heartbeatCount = 0;
     private final AtomicLong sequenceGenerator;
+    private final AtomicLong connectionGeneration = new AtomicLong(0);
     private final AtomicBoolean isConnecting = new AtomicBoolean(false);
     private PhoneNodeConfig currentConfig;
 
     private StatusListener statusListener;
+    private HumanTaskListener humanTaskListener;
+
+    public void setHumanTaskListener(HumanTaskListener listener) {
+        this.humanTaskListener = listener;
+    }
+
+    public List<PendingHumanTask> getPendingHumanTasks() {
+        List<PendingHumanTask> list = new ArrayList<>(pendingHumanTasks.values());
+        list.sort((a, b) -> Long.compare(b.createdAtMs, a.createdAtMs));
+        return list;
+    }
 
     public PhoneNodeManager(Context context, PhoneNodeJournal journal) {
         this.context = context;
@@ -210,7 +299,57 @@ public class PhoneNodeManager {
         connectWithConfig(cfg);
     }
 
+    static boolean isActiveOrHandshaking(NodeState state) {
+        return state == NodeState.CONNECTING
+                || state == NodeState.HELLO_SENT
+                || state == NodeState.REGISTERING
+                || state == NodeState.REGISTERED
+                || state == NodeState.STREAMING;
+    }
+
+    private static boolean sameTrimmed(String a, String b) {
+        String sa = a == null ? "" : a.trim();
+        String sb = b == null ? "" : b.trim();
+        return sa.equals(sb);
+    }
+
+    static boolean isSameConnectionConfig(
+            PhoneNodeConfig current,
+            PhoneNodeConfig next,
+            String currentHost,
+            int currentPort,
+            String currentNodeId) {
+        if (next == null) return false;
+        String nextHost = (next.nodeGrpcHost != null && !next.nodeGrpcHost.isEmpty())
+                ? next.nodeGrpcHost
+                : currentHost;
+        int nextPort = next.nodeGrpcPort > 0 ? next.nodeGrpcPort : currentPort;
+        String nextNodeId = (next.nodeId != null && !next.nodeId.trim().isEmpty())
+                ? next.nodeId.trim()
+                : currentNodeId;
+        boolean prevMtls = current != null && current.useMtls;
+        if (!sameTrimmed(nextHost, currentHost)
+                || nextPort != currentPort
+                || !sameTrimmed(nextNodeId, currentNodeId)
+                || next.useMtls != prevMtls) {
+            return false;
+        }
+        if (!next.useMtls) {
+            return true;
+        }
+        if (current == null) {
+            return false;
+        }
+        return sameTrimmed(current.tlsServerName, next.tlsServerName)
+                && sameTrimmed(current.serverCaCertPem, next.serverCaCertPem)
+                && sameTrimmed(current.nodeCertPem, next.nodeCertPem)
+                && sameTrimmed(current.nodeKeyPem, next.nodeKeyPem);
+    }
+
     public synchronized void connectWithConfig(PhoneNodeConfig config) {
+        boolean sameConfig = isSameConnectionConfig(
+                this.currentConfig, config, this.targetHost, this.targetPort, this.nodeId);
+
         this.currentConfig = config;
         if (config.nodeGrpcHost != null && !config.nodeGrpcHost.isEmpty()) {
             this.targetHost = config.nodeGrpcHost;
@@ -223,6 +362,15 @@ public class PhoneNodeManager {
         }
         this.autoReconnect = true;
         this.reconnectBackoffSeconds = 2;
+
+        if (sameConfig && (isConnecting.get() || isActiveOrHandshaking(currentState))) {
+            Log.i(TAG, "Ignoring duplicate connectWithConfig while already " + currentState
+                    + " for " + targetHost + ":" + targetPort);
+            return;
+        }
+        if (!sameConfig && isActiveOrHandshaking(currentState)) {
+            closeSession("Reconnecting with updated config");
+        }
         startSession();
     }
 
@@ -256,9 +404,14 @@ public class PhoneNodeManager {
     }
 
     private synchronized void startSession() {
-        if (isConnecting.get() || currentState == NodeState.STREAMING || currentState == NodeState.REGISTERED) {
+        if (isConnecting.get() || isActiveOrHandshaking(currentState)) {
             return;
         }
+        if (reconnectFuture != null) {
+            reconnectFuture.cancel(false);
+            reconnectFuture = null;
+        }
+        final long sessionGen = connectionGeneration.incrementAndGet();
         isConnecting.set(true);
         updateState(NodeState.CONNECTING, "Connecting to " + targetHost + ":" + targetPort);
 
@@ -272,9 +425,13 @@ public class PhoneNodeManager {
                 channel.shutdownNow();
             }
 
+            Network preferredNetwork = LanNetworkRouter.resolvePreferredNetwork(context, targetHost);
             OkHttpChannelBuilder builder = OkHttpChannelBuilder.forAddress(targetHost, targetPort)
                     .keepAliveTime(10, TimeUnit.SECONDS)
                     .keepAliveTimeout(5, TimeUnit.SECONDS);
+            if (preferredNetwork != null) {
+                builder.socketFactory(preferredNetwork.getSocketFactory());
+            }
 
             if (currentConfig != null && currentConfig.useMtls) {
                 try {
@@ -282,7 +439,7 @@ public class PhoneNodeManager {
                             currentConfig.serverCaCertPem,
                             currentConfig.nodeCertPem,
                             currentConfig.nodeKeyPem);
-                    builder.sslSocketFactory(bundle.socketFactory);
+                    builder.sslSocketFactory(LanNetworkRouter.bindToNetwork(bundle.socketFactory, preferredNetwork));
                     if (currentConfig.tlsServerName != null && !currentConfig.tlsServerName.trim().isEmpty()) {
                         builder.overrideAuthority(currentConfig.tlsServerName.trim());
                     }
@@ -305,17 +462,26 @@ public class PhoneNodeManager {
             requestObserver = stub.nodeSession(new StreamObserver<RoboguideNode.ServerMessage>() {
                 @Override
                 public void onNext(RoboguideNode.ServerMessage serverMessage) {
+                    if (sessionGen != connectionGeneration.get()) return;
                     handleServerMessage(serverMessage);
                 }
 
                 @Override
                 public void onError(Throwable t) {
+                    if (sessionGen != connectionGeneration.get()) {
+                        Log.i(TAG, "Ignoring stale stream error for superseded session generation " + sessionGen);
+                        return;
+                    }
                     Log.e(TAG, "NodeSession stream error: " + t.getMessage(), t);
                     handleStreamClosed("Stream error: " + t.getMessage());
                 }
 
                 @Override
                 public void onCompleted() {
+                    if (sessionGen != connectionGeneration.get()) {
+                        Log.i(TAG, "Ignoring stale stream completion for superseded session generation " + sessionGen);
+                        return;
+                    }
                     Log.i(TAG, "NodeSession stream completed by server");
                     handleStreamClosed("Stream closed by server");
                 }
@@ -332,9 +498,18 @@ public class PhoneNodeManager {
     }
 
     private synchronized void closeSession(String reason) {
+        connectionGeneration.incrementAndGet();
+        if (reconnectFuture != null) {
+            reconnectFuture.cancel(false);
+            reconnectFuture = null;
+        }
         if (heartbeatFuture != null) {
             heartbeatFuture.cancel(true);
             heartbeatFuture = null;
+        }
+        if (stateFuture != null) {
+            stateFuture.cancel(true);
+            stateFuture = null;
         }
         if (requestObserver != null) {
             try {
@@ -353,12 +528,28 @@ public class PhoneNodeManager {
     }
 
     private synchronized void handleStreamClosed(String reason) {
+        if (reason != null) {
+            String lower = reason.toLowerCase();
+            if (lower.contains("unauthenticated") || lower.contains("permission_denied")
+                    || lower.contains("not admitted") || lower.contains("revoked")) {
+                Log.w(TAG, "Halting auto-reconnect due to node credential rejection: " + reason);
+                this.autoReconnect = false;
+            }
+        }
         closeSession(reason);
         if (autoReconnect) {
             int delay = reconnectBackoffSeconds;
             reconnectBackoffSeconds = Math.min(reconnectBackoffSeconds * 2, 30);
             Log.i(TAG, "Scheduling auto-reconnect in " + delay + "s");
-            reconnectFuture = scheduler.schedule(this::startSession, delay, TimeUnit.SECONDS);
+            if (reconnectFuture != null) {
+                reconnectFuture.cancel(false);
+            }
+            reconnectFuture = scheduler.schedule(() -> {
+                synchronized (PhoneNodeManager.this) {
+                    if (!autoReconnect) return;
+                    startSession();
+                }
+            }, delay, TimeUnit.SECONDS);
         }
     }
 
@@ -429,8 +620,10 @@ public class PhoneNodeManager {
         sendRegister();
     }
 
-    private synchronized void sendRegister() {
-        if (requestObserver == null) return;
+    RoboguideNode.NodeRegistration buildNodeRegistration() {
+        String effectiveNodeId = (nodeId != null && !nodeId.trim().isEmpty())
+                ? nodeId.trim()
+                : "node-phone-unconfigured";
 
         RoboguideNode.LocalRuntime runtime = RoboguideNode.LocalRuntime.newBuilder()
                 .setName("roboguide-android-hub")
@@ -493,32 +686,112 @@ public class PhoneNodeManager {
                 .setLocalSystemId("mobile-system")
                 .build();
 
+        // 3. Human onsite arrival verification (aligned with ThinkPad capability-catalog.map-sharing.json)
+        RoboguideNode.CapabilityProfile verifyArrivalProfile = RoboguideNode.CapabilityProfile.newBuilder()
+                .setContract("observation.patrol.verify-arrival@v1")
+                .setKind("observation")
+                .setLocalSystemId("mobile-system")
+                .setReady(true)
+                .build();
+
+        RoboguideNode.OperationRef verifyArrivalOpRef = RoboguideNode.OperationRef.newBuilder()
+                .setNamespace("observation.patrol")
+                .setName("verify-arrival")
+                .setVersion("v1")
+                .build();
+
+        RoboguideNode.OperationSupport verifyArrivalOp = RoboguideNode.OperationSupport.newBuilder()
+                .setOperation(verifyArrivalOpRef)
+                .setLocalSystemId("mobile-system")
+                .build();
+
+        // 4. Human-in-the-loop physical assistance & onsite confirmation
+        RoboguideNode.CapabilityProfile assistProfile = RoboguideNode.CapabilityProfile.newBuilder()
+                .setContract("human.assist@v1")
+                .setKind("compute")
+                .setLocalSystemId("mobile-system")
+                .setReady(true)
+                .build();
+
+        RoboguideNode.OperationRef assistOpRef = RoboguideNode.OperationRef.newBuilder()
+                .setNamespace("human")
+                .setName("assist")
+                .setVersion("v1")
+                .build();
+
+        RoboguideNode.OperationSupport assistOp = RoboguideNode.OperationSupport.newBuilder()
+                .setOperation(assistOpRef)
+                .setLocalSystemId("mobile-system")
+                .build();
+
         // Resources (kind must be "space" | "compute" | "time")
         RoboguideNode.Resource pingResource = RoboguideNode.Resource.newBuilder()
-                .setId(nodeId + ":compute:local")
+                .setId(effectiveNodeId + ":compute:local")
                 .setKind("compute")
                 .setCapacity(1)
                 .setLocalSystemId("mobile-system")
                 .build();
 
         RoboguideNode.Resource cameraResource = RoboguideNode.Resource.newBuilder()
-                .setId(nodeId + ":compute:camera")
+                .setId(effectiveNodeId + ":compute:camera")
                 .setKind("compute")
                 .setCapacity(1)
                 .setLocalSystemId("mobile-system")
                 .build();
 
-        RoboguideNode.NodeRegistration reg = RoboguideNode.NodeRegistration.newBuilder()
-                .setNodeId(nodeId)
+        RoboguideNode.Resource humanResource = RoboguideNode.Resource.newBuilder()
+                .setId(effectiveNodeId + ":compute:human")
+                .setKind("compute")
+                .setCapacity(1)
+                .setLocalSystemId("mobile-system")
+                .build();
+
+        // Reported (self-observed) device state channels; values come only from real Android APIs.
+        RoboguideNode.StateExportDescriptor batteryExport = RoboguideNode.StateExportDescriptor.newBuilder()
+                .setExportId(STATE_EXPORT_BATTERY)
+                .setLocalSystemId("mobile-system")
+                .setObjectClass(RoboguideNode.StateObjectClass.NODE)
+                .setObjectType("device.battery")
+                .setObjectId(effectiveNodeId)
+                .setSemantic(RoboguideNode.StateSemantic.REPORTED)
+                .setPayloadSchema("android.battery/v1")
+                .setValidForMs(STATE_PUBLISH_INTERVAL_MS * 3)
+                .build();
+        RoboguideNode.StateExportDescriptor connectivityExport = RoboguideNode.StateExportDescriptor.newBuilder()
+                .setExportId(STATE_EXPORT_CONNECTIVITY)
+                .setLocalSystemId("mobile-system")
+                .setObjectClass(RoboguideNode.StateObjectClass.NODE)
+                .setObjectType("device.connectivity")
+                .setObjectId(effectiveNodeId)
+                .setSemantic(RoboguideNode.StateSemantic.REPORTED)
+                .setPayloadSchema("android.connectivity/v1")
+                .setValidForMs(STATE_PUBLISH_INTERVAL_MS * 3)
+                .build();
+
+        return RoboguideNode.NodeRegistration.newBuilder()
+                .setNodeId(effectiveNodeId)
                 .setNodeContractVersion(NODE_CONTRACT_VERSION)
                 .addLocalSystems(localSystem)
                 .addCapabilityProfiles(pingProfile)
                 .addCapabilityProfiles(obsProfile)
+                .addCapabilityProfiles(verifyArrivalProfile)
+                .addCapabilityProfiles(assistProfile)
                 .addOperationSupport(pingOp)
                 .addOperationSupport(obsOp)
+                .addOperationSupport(verifyArrivalOp)
+                .addOperationSupport(assistOp)
                 .addResources(pingResource)
                 .addResources(cameraResource)
+                .addResources(humanResource)
+                .addStateExports(batteryExport)
+                .addStateExports(connectivityExport)
                 .build();
+    }
+
+    private synchronized void sendRegister() {
+        if (requestObserver == null) return;
+
+        RoboguideNode.NodeRegistration reg = buildNodeRegistration();
 
         RoboguideNode.Register regMsg = RoboguideNode.Register.newBuilder()
                 .setRegistration(reg)
@@ -547,6 +820,55 @@ public class PhoneNodeManager {
         replaySnapshots();
 
         startHeartbeatLoop();
+        startStateLoop();
+    }
+
+    private synchronized void startStateLoop() {
+        if (stateFuture != null) {
+            stateFuture.cancel(true);
+        }
+        stateFuture = scheduler.scheduleAtFixedRate(this::sendStateObservations,
+                1000, STATE_PUBLISH_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /** Publishes real battery/link readings as REPORTED node state; skips channels with no reading. */
+    private synchronized void sendStateObservations() {
+        if (requestObserver == null || currentState != NodeState.STREAMING) {
+            return;
+        }
+        try {
+            long now = System.currentTimeMillis();
+            RoboguideNode.StateObservationBatch.Builder batch = RoboguideNode.StateObservationBatch.newBuilder()
+                    .setSessionId(sessionId);
+
+            PhoneDeviceTelemetry.Battery battery = PhoneDeviceTelemetry.readBattery(context);
+            if (battery != null) {
+                batch.addObservations(RoboguideNode.StateObservation.newBuilder()
+                        .setExportId(STATE_EXPORT_BATTERY)
+                        .setJsonValue(com.google.protobuf.ByteString.copyFromUtf8(battery.toJson().toString()))
+                        .setHasSourceObservedAt(true)
+                        .setSourceObservedAtMs(now)
+                        .build());
+            }
+            JSONObject link = PhoneDeviceTelemetry.readConnectivity(context);
+            if (link != null) {
+                batch.addObservations(RoboguideNode.StateObservation.newBuilder()
+                        .setExportId(STATE_EXPORT_CONNECTIVITY)
+                        .setJsonValue(com.google.protobuf.ByteString.copyFromUtf8(link.toString()))
+                        .setHasSourceObservedAt(true)
+                        .setSourceObservedAtMs(now)
+                        .build());
+            }
+            if (batch.getObservationsCount() == 0) {
+                return;
+            }
+            batch.setSequence(sequenceGenerator.getAndIncrement());
+            requestObserver.onNext(RoboguideNode.NodeMessage.newBuilder()
+                    .setStateObservationBatch(batch.build())
+                    .build());
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to publish state observations: " + e.getMessage());
+        }
     }
 
     private void replaySnapshots() {
@@ -737,17 +1059,494 @@ public class PhoneNodeManager {
         }
     }
 
-    private void processExecution(String executionId, String operation, String paramsJson) {
+    void processExecution(String executionId, String operation, String paramsJson) {
         if ("system.ping@v1".equals(operation)) {
             executePing(executionId);
         } else if ("observation.acquire@v1".equals(operation)) {
-            executeObservationAcquire(executionId, paramsJson);
+            if (isHeadlessAutoCapture(paramsJson)) {
+                executeObservationAcquire(executionId, paramsJson);
+            } else {
+                enqueueHumanTask(executionId, operation, "capture", paramsJson);
+            }
+        } else if ("observation.patrol.verify-arrival@v1".equals(operation)) {
+            enqueueHumanTask(executionId, operation, "verify_arrival", paramsJson);
+        } else if ("human.assist@v1".equals(operation)) {
+            enqueueHumanTask(executionId, operation, "assist", paramsJson);
         } else {
             String err = "E_UNSUPPORTED_OPERATION: Operation " + operation + " is not supported by phone node";
             boolean failed = journal.atomicTransitionPhase(executionId, "STARTED", "FAILED", err);
             if (failed) {
                 emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.FAILED, err);
             }
+        }
+    }
+
+    private static boolean isHeadlessAutoCapture(String paramsJson) {
+        if (paramsJson == null || paramsJson.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject obj = new JSONObject(paramsJson);
+            return obj.optBoolean("auto_capture", false) || obj.optBoolean("headless", false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String firstNonEmpty(JSONObject obj, String... keys) {
+        if (obj == null) return "";
+        for (String key : keys) {
+            String val = obj.optString(key, "").trim();
+            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) {
+                return val;
+            }
+        }
+        return "";
+    }
+
+    private void notifyHumanTaskReceived(PendingHumanTask task) {
+        HumanTaskListener listener = this.humanTaskListener;
+        if (listener == null) return;
+        Handler h = getMainHandler();
+        if (h != null) {
+            h.post(() -> listener.onHumanTaskReceived(task));
+        } else {
+            listener.onHumanTaskReceived(task);
+        }
+    }
+
+    private void notifyHumanTaskResolved(String executionId, String phase) {
+        HumanTaskListener listener = this.humanTaskListener;
+        if (listener == null) return;
+        Handler h = getMainHandler();
+        if (h != null) {
+            h.post(() -> listener.onHumanTaskResolved(executionId, phase));
+        } else {
+            listener.onHumanTaskResolved(executionId, phase);
+        }
+    }
+
+    private void enqueueHumanTask(String executionId, String operation, String kind, String paramsJson) {
+        JSONObject obj = new JSONObject();
+        try {
+            if (paramsJson != null && !paramsJson.trim().isEmpty()) {
+                obj = new JSONObject(paramsJson);
+            }
+        } catch (Exception ignored) {}
+
+        String predicate = firstNonEmpty(obj, "predicate", "expected");
+        String relatedNodeId = firstNonEmpty(obj, "node_id", "entity_id", "target_node_id");
+        String relatedRegion = firstNonEmpty(obj, "target_region", "target_name", "region");
+        String prompt = firstNonEmpty(obj, "prompt", "instruction", "objective", "expected", "predicate");
+        String title;
+
+        if ("capture".equals(kind)) {
+            title = "协同现场高精采图请求";
+            if (prompt.isEmpty()) {
+                prompt = relatedRegion.isEmpty()
+                        ? "请对准现场目标拍摄高精照片并确认回传"
+                        : "请在「" + relatedRegion + "」拍摄现场高清照片并回传";
+            }
+        } else if ("verify_arrival".equals(kind)) {
+            title = "现场到场停稳人工核验";
+            if (prompt.isEmpty()) {
+                if (!relatedNodeId.isEmpty() && !relatedRegion.isEmpty()) {
+                    prompt = "请现场确认 " + relatedNodeId + " 已到达「" + relatedRegion + "」并停稳";
+                } else {
+                    prompt = "请现场核验机器狗到场并停稳后确认";
+                }
+            }
+        } else {
+            title = "人机协同现场协助";
+            if (prompt.isEmpty()) {
+                if (!relatedNodeId.isEmpty() && !relatedRegion.isEmpty()) {
+                    prompt = relatedNodeId + " 在「" + relatedRegion + "」请求人工协助（如开门或确认放行）";
+                } else {
+                    prompt = "集群请求现场人工协助，请在完成后确认或说明情况";
+                }
+            }
+        }
+
+        PendingHumanTask task = new PendingHumanTask(
+                executionId,
+                operation,
+                kind,
+                title,
+                prompt,
+                predicate,
+                relatedNodeId,
+                relatedRegion,
+                paramsJson != null ? paramsJson : "{}",
+                System.currentTimeMillis());
+        pendingHumanTasks.put(executionId, task);
+        notifyHumanTaskReceived(task);
+        Log.i(TAG, "Enqueued interactive human task: execution=" + executionId + ", op=" + operation + ", kind=" + kind);
+    }
+
+    public JSONObject respondHumanTaskSync(String executionId, String decision, String note, boolean attachCapture) {
+        JSONObject res = new JSONObject();
+        PendingHumanTask task = executionId != null ? pendingHumanTasks.remove(executionId) : null;
+        if (task == null) {
+            try {
+                res.put("ok", false);
+                res.put("error", "Task not found or already resolved");
+            } catch (Exception ignored) {}
+            return res;
+        }
+
+        String normalizedDecision = "reject".equalsIgnoreCase(decision) || "rejected".equalsIgnoreCase(decision)
+                ? "reject" : "confirm";
+        String cleanNote = note != null ? note.trim() : "";
+        String effectiveNodeId = (nodeId != null && !nodeId.trim().isEmpty()) ? nodeId.trim() : "node-phone";
+        long now = System.currentTimeMillis();
+
+        try {
+            if ("reject".equals(normalizedDecision)) {
+                JSONObject reasonObj = new JSONObject();
+                reasonObj.put("status", "rejected");
+                reasonObj.put("operation", task.operation);
+                reasonObj.put("decision", "rejected");
+                reasonObj.put("verified", false);
+                if (!cleanNote.isEmpty()) reasonObj.put("note", cleanNote);
+                reasonObj.put("node_id", effectiveNodeId);
+                reasonObj.put("timestamp_ms", now);
+                String reasonJson = reasonObj.toString();
+
+                journal.atomicTransitionPhase(executionId, "STARTED", "FAILED", reasonJson);
+                emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.FAILED, reasonJson);
+                notifyHumanTaskResolved(executionId, "FAILED");
+                res.put("ok", true);
+                res.put("phase", "FAILED");
+                res.put("reason", reasonJson);
+                return res;
+            }
+
+            boolean needsCapture = attachCapture || "capture".equals(task.kind);
+            if (needsCapture) {
+                CameraCaptureHelper.CaptureResult capture = CameraCaptureHelper.captureObservation(
+                        context, executionId, task.prompt, false);
+                if (!capture.success) {
+                    String err = capture.errorMessage != null ? capture.errorMessage : "E_CAMERA_CAPTURE_FAILED";
+                    journal.atomicTransitionPhase(executionId, "STARTED", "FAILED", err);
+                    emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.FAILED, err);
+                    notifyHumanTaskResolved(executionId, "FAILED");
+                    res.put("ok", false);
+                    res.put("phase", "FAILED");
+                    res.put("error", err);
+                    return res;
+                }
+
+                boolean uploaded = uploadAndVerifyArtifact(executionId, capture.filePath, capture.sha256Digest, capture.sizeBytes);
+                if ("capture".equals(task.kind) && !uploaded) {
+                    String uploadErr = "E_ARTIFACT_UPLOAD_FAILED: Artifact could not be uploaded or verified with Controller CAS";
+                    journal.atomicTransitionPhase(executionId, "STARTED", "FAILED", uploadErr);
+                    emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.FAILED, uploadErr);
+                    notifyHumanTaskResolved(executionId, "FAILED");
+                    res.put("ok", false);
+                    res.put("phase", "FAILED");
+                    res.put("error", uploadErr);
+                    return res;
+                }
+
+                JSONObject reportObj = new JSONObject();
+                reportObj.put("status", "ok");
+                reportObj.put("operation", task.operation);
+                reportObj.put("decision", "confirmed");
+                reportObj.put("verified", true);
+                if ("verify_arrival".equals(task.kind)) {
+                    reportObj.put("arrival_method", "explicit-human-onsite-confirmation");
+                }
+                if (!task.predicate.isEmpty()) reportObj.put("predicate", task.predicate);
+                if (!cleanNote.isEmpty()) reportObj.put("note", cleanNote);
+                reportObj.put("node_id", effectiveNodeId);
+                reportObj.put("timestamp_ms", now);
+
+                JSONObject artifactObj = new JSONObject();
+                artifactObj.put("digest", capture.sha256Digest);
+                artifactObj.put("path", capture.filePath);
+                artifactObj.put("size_bytes", capture.sizeBytes);
+                artifactObj.put("mime_type", capture.mimeType);
+                artifactObj.put("timestamp_ms", capture.timestampMs);
+                artifactObj.put("uploaded_to_controller", uploaded);
+                reportObj.put("artifact", artifactObj);
+
+                String resultJson = reportObj.toString();
+                journal.atomicCompleteArtifactExecution(executionId, resultJson,
+                        capture.sha256Digest, capture.filePath, capture.sizeBytes);
+                emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.COMPLETED, resultJson);
+                notifyHumanTaskResolved(executionId, "COMPLETED");
+                res.put("ok", true);
+                res.put("phase", "COMPLETED");
+                res.put("digest", capture.sha256Digest);
+                res.put("filePath", capture.filePath);
+                res.put("uploaded", uploaded);
+                return res;
+            }
+
+            JSONObject reportObj = new JSONObject();
+            reportObj.put("status", "ok");
+            reportObj.put("operation", task.operation);
+            reportObj.put("decision", "confirmed");
+            reportObj.put("verified", true);
+            if ("verify_arrival".equals(task.kind)) {
+                reportObj.put("arrival_method", "explicit-human-onsite-confirmation");
+            }
+            if (!task.predicate.isEmpty()) reportObj.put("predicate", task.predicate);
+            if (!cleanNote.isEmpty()) reportObj.put("note", cleanNote);
+            reportObj.put("node_id", effectiveNodeId);
+            reportObj.put("timestamp_ms", now);
+            String resultJson = reportObj.toString();
+
+            journal.atomicTransitionPhase(executionId, "STARTED", "COMPLETED", resultJson);
+            emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.COMPLETED, resultJson);
+            notifyHumanTaskResolved(executionId, "COMPLETED");
+            res.put("ok", true);
+            res.put("phase", "COMPLETED");
+            return res;
+        } catch (Exception e) {
+            try {
+                res.put("ok", false);
+                res.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+            return res;
+        }
+    }
+
+    public JSONObject captureAndUploadReferencePhotoSync(String label) {
+        JSONObject res = new JSONObject();
+        try {
+            if (context != null) {
+                currentConfig = PhoneNodeConfig.load(context);
+            }
+            String refId = "ref-" + UUID.randomUUID().toString().substring(0, 8);
+            String safeLabel = (label != null && !label.trim().isEmpty()) ? label.trim() : "target-reference";
+            CameraCaptureHelper.CaptureResult capture = CameraCaptureHelper.captureObservation(
+                    context, refId, safeLabel, false);
+            if (!capture.success) {
+                res.put("success", false);
+                res.put("error", capture.errorMessage != null ? capture.errorMessage : "Camera capture failed");
+                return res;
+            }
+            boolean uploaded = false;
+            try {
+                uploaded = uploadAndVerifyArtifact(refId, capture.filePath, capture.sha256Digest, capture.sizeBytes);
+            } catch (Exception ignored) {
+                uploaded = false;
+            }
+            res.put("success", true);
+            res.put("filePath", capture.filePath);
+            res.put("digest", capture.sha256Digest);
+            res.put("sizeBytes", capture.sizeBytes);
+            res.put("mimeType", capture.mimeType);
+            res.put("timestampMs", capture.timestampMs);
+            res.put("uploadedToCluster", uploaded);
+            return res;
+        } catch (Exception e) {
+            try {
+                res.put("success", false);
+                res.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+            return res;
+        }
+    }
+
+    static int computeDownsampleFactor(int width, int height, int maxEdgePx) {
+        if (width <= 0 || height <= 0 || maxEdgePx <= 0) {
+            return 1;
+        }
+        int sample = 1;
+        int longest = Math.max(width, height);
+        while ((longest / (sample * 2)) >= maxEdgePx) {
+            sample *= 2;
+        }
+        return sample;
+    }
+
+    static int exifOrientationToDegrees(int exifOrientation) {
+        switch (exifOrientation) {
+            case ExifInterface.ORIENTATION_ROTATE_90:
+            case ExifInterface.ORIENTATION_TRANSPOSE:
+                return 90;
+            case ExifInterface.ORIENTATION_ROTATE_180:
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                return 180;
+            case ExifInterface.ORIENTATION_ROTATE_270:
+            case ExifInterface.ORIENTATION_TRANSVERSE:
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    static boolean exifOrientationNeedsHorizontalFlip(int exifOrientation) {
+        switch (exifOrientation) {
+            case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+            case ExifInterface.ORIENTATION_TRANSPOSE:
+            case ExifInterface.ORIENTATION_TRANSVERSE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public JSONObject importAndUploadReferencePhotoSync(Uri sourceUri, String label) {
+        JSONObject res = new JSONObject();
+        Bitmap decoded = null;
+        Bitmap rotated = null;
+        Bitmap finalBmp = null;
+        try {
+            if (context != null) {
+                currentConfig = PhoneNodeConfig.load(context);
+            }
+            if (context == null || sourceUri == null) {
+                res.put("success", false);
+                res.put("error", "无效的图片来源或上下文不可用");
+                return res;
+            }
+            byte[] rawBytes;
+            try (InputStream in = context.getContentResolver().openInputStream(sourceUri)) {
+                if (in == null) {
+                    res.put("success", false);
+                    res.put("error", "无法读取所选相册图片");
+                    return res;
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                int total = 0;
+                int maxBytes = 25 * 1024 * 1024;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > maxBytes) {
+                        res.put("success", false);
+                        res.put("error", "所选图片超过 25MB 上限");
+                        return res;
+                    }
+                    baos.write(buf, 0, n);
+                }
+                rawBytes = baos.toByteArray();
+            }
+            if (rawBytes.length == 0) {
+                res.put("success", false);
+                res.put("error", "所选图片内容为空");
+                return res;
+            }
+
+            int rotateDeg = 0;
+            boolean flipHorizontal = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try (ByteArrayInputStream exifStream = new ByteArrayInputStream(rawBytes)) {
+                    ExifInterface exif = new ExifInterface(exifStream);
+                    int orient = exif.getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                    rotateDeg = exifOrientationToDegrees(orient);
+                    flipHorizontal = exifOrientationNeedsHorizontalFlip(orient);
+                } catch (Throwable ignored) {}
+            }
+
+            BitmapFactory.Options boundsOpts = new BitmapFactory.Options();
+            boundsOpts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, boundsOpts);
+
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = computeDownsampleFactor(boundsOpts.outWidth, boundsOpts.outHeight, 1600);
+            decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, decodeOpts);
+            if (decoded == null) {
+                res.put("success", false);
+                res.put("error", "无法解码所选图片，请选择 JPG 或 PNG 图片");
+                return res;
+            }
+
+            Bitmap current = decoded;
+            if (rotateDeg != 0 || flipHorizontal) {
+                Matrix matrix = new Matrix();
+                if (flipHorizontal) {
+                    matrix.postScale(-1f, 1f);
+                }
+                if (rotateDeg != 0) {
+                    matrix.postRotate(rotateDeg);
+                }
+                rotated = Bitmap.createBitmap(
+                        current, 0, 0, current.getWidth(), current.getHeight(), matrix, true);
+                if (rotated != current) {
+                    current.recycle();
+                    decoded = null;
+                }
+                current = rotated;
+            }
+
+            int curMax = Math.max(current.getWidth(), current.getHeight());
+            if (curMax > 1600) {
+                float scale = 1600f / curMax;
+                int dstW = Math.max(1, Math.round(current.getWidth() * scale));
+                int dstH = Math.max(1, Math.round(current.getHeight() * scale));
+                finalBmp = Bitmap.createScaledBitmap(current, dstW, dstH, true);
+                if (finalBmp != current) {
+                    current.recycle();
+                    rotated = null;
+                    decoded = null;
+                }
+                current = finalBmp;
+            }
+
+            String refId = "ref-" + UUID.randomUUID().toString().substring(0, 8);
+            long now = System.currentTimeMillis();
+            File artifactDir = new File(context.getFilesDir(), "artifacts");
+            if (!artifactDir.exists()) {
+                artifactDir.mkdirs();
+            }
+            File outputFile = new File(artifactDir, "ref_gallery_" + refId + "_" + now + ".jpg");
+            try (FileOutputStream fos = new FileOutputStream(outputFile)) {
+                if (!current.compress(Bitmap.CompressFormat.JPEG, 88, fos)) {
+                    res.put("success", false);
+                    res.put("error", "图片编码压缩失败");
+                    return res;
+                }
+                fos.flush();
+            }
+
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] fileBuf = new byte[8192];
+            int r;
+            try (FileInputStream fis = new FileInputStream(outputFile)) {
+                while ((r = fis.read(fileBuf)) != -1) {
+                    digest.update(fileBuf, 0, r);
+                }
+            }
+            byte[] hash = digest.digest();
+            StringBuilder sb = new StringBuilder("sha256:");
+            for (byte b : hash) {
+                sb.append(String.format(Locale.US, "%02x", b));
+            }
+            String sha256Digest = sb.toString();
+            long sizeBytes = outputFile.length();
+
+            boolean uploaded = false;
+            try {
+                uploaded = uploadAndVerifyArtifact(refId, outputFile.getAbsolutePath(), sha256Digest, sizeBytes);
+            } catch (Exception ignored) {
+                uploaded = false;
+            }
+
+            res.put("success", true);
+            res.put("filePath", outputFile.getAbsolutePath());
+            res.put("digest", sha256Digest);
+            res.put("sizeBytes", sizeBytes);
+            res.put("mimeType", "image/jpeg");
+            res.put("timestampMs", now);
+            res.put("uploadedToCluster", uploaded);
+            return res;
+        } catch (Exception e) {
+            try {
+                res.put("success", false);
+                res.put("error", e.getMessage() != null ? e.getMessage() : "导入图片失败");
+            } catch (Exception ignored) {}
+            return res;
+        } finally {
+            if (finalBmp != null && !finalBmp.isRecycled()) finalBmp.recycle();
+            if (rotated != null && !rotated.isRecycled()) rotated.recycle();
+            if (decoded != null && !decoded.isRecycled()) decoded.recycle();
         }
     }
 
@@ -861,6 +1660,28 @@ public class PhoneNodeManager {
         }
     }
 
+    private HttpURLConnection openArtifactConnection(
+            URL url,
+            PhoneNodeSecurityHelper.SslBundle bundle,
+            Network preferredNetwork) throws Exception {
+        HttpURLConnection conn;
+        if (preferredNetwork != null) {
+            try {
+                conn = (HttpURLConnection) preferredNetwork.openConnection(url);
+            } catch (Exception ignored) {
+                conn = (HttpURLConnection) url.openConnection();
+            }
+        } else {
+            conn = (HttpURLConnection) url.openConnection();
+        }
+        applyTlsToConnection(conn, bundle);
+        if (preferredNetwork != null && conn instanceof HttpsURLConnection && bundle != null && bundle.socketFactory != null) {
+            ((HttpsURLConnection) conn).setSSLSocketFactory(
+                    LanNetworkRouter.bindToNetwork(bundle.socketFactory, preferredNetwork));
+        }
+        return conn;
+    }
+
     /**
      * Uploads captured artifact bytes to the formal Controller Artifact HTTP service and verifies CAS retrieval.
      */
@@ -878,11 +1699,17 @@ public class PhoneNodeManager {
 
             PhoneNodeSecurityHelper.SslBundle artifactSslBundle = null;
             if (currentConfig != null && (currentConfig.useMtls || artifactBaseUrl.startsWith("https://"))) {
+                String certPem = (currentConfig.nodeCertPem != null && !currentConfig.nodeCertPem.trim().isEmpty())
+                        ? currentConfig.nodeCertPem
+                        : currentConfig.artifactCertPem;
+                String keyPem = (currentConfig.nodeKeyPem != null && !currentConfig.nodeKeyPem.trim().isEmpty())
+                        ? currentConfig.nodeKeyPem
+                        : currentConfig.artifactKeyPem;
                 try {
                     artifactSslBundle = PhoneNodeSecurityHelper.buildSslBundle(
                             currentConfig.serverCaCertPem,
-                            currentConfig.nodeCertPem,
-                            currentConfig.nodeKeyPem);
+                            certPem,
+                            keyPem);
                 } catch (Exception e) {
                     Log.w(TAG, "Could not build Artifact client mTLS bundle: " + e.getMessage());
                 }
@@ -890,8 +1717,8 @@ public class PhoneNodeManager {
 
             // 1. POST /v1/artifact-uploads
             URL startUrl = new URL(artifactBaseUrl + "/v1/artifact-uploads");
-            HttpURLConnection conn1 = (HttpURLConnection) startUrl.openConnection();
-            applyTlsToConnection(conn1, artifactSslBundle);
+            Network preferredNetwork = LanNetworkRouter.resolvePreferredNetwork(context, startUrl.getHost());
+            HttpURLConnection conn1 = openArtifactConnection(startUrl, artifactSslBundle, preferredNetwork);
             conn1.setRequestMethod("POST");
             conn1.setRequestProperty("Content-Type", "application/json");
             conn1.setDoOutput(true);
@@ -911,8 +1738,7 @@ public class PhoneNodeManager {
 
             // 2. POST /v1/artifact-uploads/{id}/content
             URL contentUrl = new URL(artifactBaseUrl + "/v1/artifact-uploads/" + uploadId + "/content");
-            HttpURLConnection conn2 = (HttpURLConnection) contentUrl.openConnection();
-            applyTlsToConnection(conn2, artifactSslBundle);
+            HttpURLConnection conn2 = openArtifactConnection(contentUrl, artifactSslBundle, preferredNetwork);
             conn2.setRequestMethod("POST");
             conn2.setRequestProperty("Content-Type", "application/octet-stream");
             conn2.setDoOutput(true);
@@ -938,8 +1764,7 @@ public class PhoneNodeManager {
 
             // 3. POST /v1/artifact-uploads/{id}/finalize
             URL finalizeUrl = new URL(artifactBaseUrl + "/v1/artifact-uploads/" + uploadId + "/finalize");
-            HttpURLConnection conn3 = (HttpURLConnection) finalizeUrl.openConnection();
-            applyTlsToConnection(conn3, artifactSslBundle);
+            HttpURLConnection conn3 = openArtifactConnection(finalizeUrl, artifactSslBundle, preferredNetwork);
             conn3.setRequestMethod("POST");
             conn3.setRequestProperty("Content-Type", "application/json");
             conn3.setDoOutput(true);
@@ -959,8 +1784,7 @@ public class PhoneNodeManager {
 
             // 4. Remote CAS Retrieval Verification: GET /v1/artifacts/{digest}
             URL verifyUrl = new URL(artifactBaseUrl + "/v1/artifacts/" + sha256Digest);
-            HttpURLConnection connVerify = (HttpURLConnection) verifyUrl.openConnection();
-            applyTlsToConnection(connVerify, artifactSslBundle);
+            HttpURLConnection connVerify = openArtifactConnection(verifyUrl, artifactSslBundle, preferredNetwork);
             connVerify.setRequestMethod("GET");
             connVerify.setConnectTimeout(3000);
             connVerify.setReadTimeout(10000);
@@ -1044,13 +1868,17 @@ public class PhoneNodeManager {
         sendNodeMessage(RoboguideNode.NodeMessage.newBuilder().setCommandReceipt(receipt).build());
 
         // 3. Act on cancellation status
+        boolean removedPending = pendingHumanTasks.remove(executionId) != null;
         if (cancelResult.status == PhoneNodeJournal.CancelStatus.CANCELLED_ACTIVE) {
             Future<?> activeTask = activeExecutionTasks.remove(executionId);
             if (activeTask != null) {
                 activeTask.cancel(true);
             }
             emitExecutionPhase(executionId, RoboguideNode.ExecutionPhase.CANCELLED, "Execution cancelled by Controller");
+            notifyHumanTaskResolved(executionId, "CANCELLED");
             Log.i(TAG, "Active execution cancelled: " + executionId);
+        } else if (removedPending) {
+            notifyHumanTaskResolved(executionId, "CANCELLED");
         } else if (cancelResult.status == PhoneNodeJournal.CancelStatus.RECORDED_PRE_CANCEL) {
             Log.i(TAG, "Pre-cancel recorded for execution=" + executionId);
         } else if (cancelResult.status == PhoneNodeJournal.CancelStatus.ALREADY_TERMINAL) {
