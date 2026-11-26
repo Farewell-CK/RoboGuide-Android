@@ -7,6 +7,7 @@
     "dev": "vite --host 0.0.0.0 --port 8088",
     "build": "vue-tsc && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 8088",
+    "test": "node src/__tests__/run-tests.mjs",
     "cap:sync": "cap sync android"
   },
   "dependencies": {
